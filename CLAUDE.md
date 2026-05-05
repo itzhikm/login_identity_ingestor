@@ -12,21 +12,21 @@ Per the spec, deployment is via a **`docker-compose.yaml`** that needs to be aut
 
 Two consumption modes are selected by the `BACKFILL` env var:
 
-- **Incremental** (`BACKFILL=false`, default): stable `group.id=identity_pipeline`, `enable.auto.commit=False`, resumes from last committed offset. The in-process window filter is **OFF** — incremental runs only see events past the last commit, so there is nothing to drop.
-- **Backfill** (`BACKFILL=true`): per-date `group.id=identity_pipeline_{date}`, `auto.offset.reset=earliest`, **no commit**. The in-process window filter `day_start <= event_ts < day_end` scopes the run to the requested day. Use this to re-process a historical day without disturbing the production offset.
-
-The consumer stops after `KAFKA_MAX_EMPTY_POLLS` (default 3) consecutive empty polls — there is no EOF signal in this design.
+- **Incremental** (`BACKFILL=false`, default): **continuous service**. Stable `group.id=identity_pipeline`, `enable.auto.commit=False`, resumes from last committed offset. Loops `consume_batch → parse → DataFrame → insert_events → commit` until `SIGINT`/`SIGTERM` sets the stop event. Empty polls just continue (no exit). The in-process window filter is **OFF** — incremental runs only see events past the last commit, so there is nothing to drop.
+- **Backfill** (`BACKFILL=true`): **one-shot drain**. Per-date `group.id=identity_pipeline_{date}`, `auto.offset.reset=earliest`, **no commit**. Drains until `KAFKA_MAX_EMPTY_POLLS` consecutive empty polls (the only mode that uses this exit signal), then writes the whole DataFrame and exits. The in-process window filter `day_start <= event_ts < day_end` scopes the run to the requested day. Use this to re-process a historical day without disturbing the production offset.
 
 ## Load-bearing invariants — do not violate
 
 These are explicit rules from the spec that preserve at-least-once delivery, idempotency, and SQL safety. Don't "clean them up":
 
-1. **Consumer lifecycle is fixed**: `make_consumer() → consume_events() → DB writes → commit() → close()` (with `close()` in `finally`). **Never** call `commit` inside `consume_events` — committing before the DB write breaks at-least-once. A crash between consume and commit must be safe to retry (idempotent DB writes + uncommitted offsets).
+1. **Consumer lifecycle is fixed**, mode-dependent (with `consumer.close()` always in `finally`):
+   - **Incremental**: per-batch — `consume_batch() → DB write → consumer.commit()` inside the loop. The commit boundary is one poll batch. **Never** commit before the DB write completes — a crash between insert and commit must be safe to retry (idempotent DB writes + uncommitted offsets).
+   - **Backfill**: one-shot — `drain() → DB write → close()`. **No commit at all** (the per-date group ID is throwaway).
 2. **Email-pair normalization happens in `db.py` only.** `correlator.py` does **not** enforce `email_a < email_b`. Don't duplicate the normalization in two places.
 3. **`get_groups()` returns only groups with `size > 1`.** Singletons are filtered out by contract — this is not a bug.
 4. **DB connection ownership**: every DB function opens, uses, and closes its own connection in `finally`. Do **not** introduce a shared pool without revisiting this design.
 5. **SQL safety**: parameterized queries with `%s` placeholders only. Never f-string user input into SQL.
-6. **DB ingestion uses pandas, batched.** Build a `DataFrame` from parsed events and write in chunks of at most `INGESTION_BATCH_SIZE` (default 500). All ingest batches must succeed before `consumer.commit()` is called — the per-batch flushes are not commit points.
+6. **DB ingestion uses pandas, chunked.** Build a `DataFrame` from the parsed events of one Kafka poll batch and write it in chunks of at most `INGESTION_BATCH_SIZE` (default 500). All ingestion chunks for the current poll batch must succeed (one Postgres txn) before `consumer.commit()` is called. The Kafka commit point is one **poll batch**, not one ingestion chunk.
 
 ## Configuration (env vars)
 
